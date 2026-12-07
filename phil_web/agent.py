@@ -1,0 +1,487 @@
+# SPDX-License-Identifier: MIT
+# Phil Web - the browser edition of Phil
+# Copyright (c) 2026 David Aluu
+# Licensed under the MIT License. See the LICENSE file in the project root.
+
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+
+from .actions import Action, ActionExecutor, ActionError, parse_action
+from .browser import BrowserError
+from .model import ModelError
+from .prompts import build_agent_prompt, build_agent_user_prompt, build_planner_prompt
+from .safety import host_of, origin_of, risky_word
+from .screen import ScreenTracker
+from .shortcuts import RecordedStep, RunRecord
+
+
+@dataclass
+class RunResult:
+    status: str
+    steps: int
+    message: str
+
+    @property
+    def success(self) -> bool:
+        return self.status == "completed"
+
+
+@dataclass
+class RunStats:
+    steps: int = 0
+    planner_calls: int = 0
+    agent_calls: int = 0
+    full_trees: int = 0
+    diff_trees: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    token_usage_reported: bool = False
+    elapsed: float = 0.0
+    shortcut_replay: str = ""
+
+
+class Agent:
+    def __init__(self, browser, model, settings, confirm=None, handoff=None,
+                 tracker=None, sleep=time.sleep, clock=time.monotonic) -> None:
+        self.browser = browser
+        self.model = model
+        self.settings = settings
+        self.confirm = confirm
+        self.handoff = handoff
+        self.tracker = tracker or ScreenTracker(settings.overlap_threshold, settings.always_send_full_tree)
+        self.sleep = sleep
+        self.clock = clock
+        self.logger = logging.getLogger("phil_web")
+        self.last_run: RunRecord | None = None
+        self.last_stats = RunStats()
+        if (settings.confirm_risky or settings.confirm_new_domain) and confirm is None:
+            raise ValueError("A confirm callback is required when confirmations are enabled.")
+
+    def _visited_gates(self, action: Action, target_node=None) -> bool:
+        if action.action in {"goto", "new_tab"}:
+            url = action.url
+            if action.action == "goto" and not url:
+                return True
+            if url:
+                host = host_of(url)
+                if self.settings.confirm_new_domain and host not in self.visited_hosts:
+                    if self.confirm:
+                        allowed = self.confirm(
+                            f"This opens a site you have not visited in this run: {host}"
+                        )
+                        if not allowed:
+                            return False
+        if action.action in {"click", "double_click"} and target_node and target_node.href:
+            host = host_of(target_node.href)
+            if self.settings.confirm_new_domain and host and host not in self.visited_hosts:
+                if self.confirm and not self.confirm(
+                    f"This opens a site you have not visited in this run: {host}"
+                ):
+                    return False
+        return True
+
+    def _risky_gate(self, action: Action, target_node=None) -> bool:
+        if not self.settings.confirm_risky or self.risky_approved:
+            return True
+        word = None
+        label = ""
+        if action.action in {"click", "double_click"} and target_node:
+            label = " ".join([target_node.text, target_node.name, target_node.dom_id,
+                              target_node.name_attr]).strip()
+            word = risky_word(label)
+        elif action.action == "press_key" and action.key == "Enter":
+            for node in self.tracker.current_nodes:
+                if node.submit and not node.disabled:
+                    label = " ".join([node.text, node.name, node.dom_id, node.name_attr]).strip()
+                    word = risky_word(label)
+                    if word:
+                        break
+        if word:
+            message = (
+                f"This looks like a '{word}' control and may be hard to undo.\n"
+                f"  Phil Web wants to run: {action.summary_line()}"
+            )
+            return bool(self.confirm and self.confirm(message))
+        return True
+
+    def _observe(self) -> tuple[object, object]:
+        info = self.browser.page_info()
+        raw = self.browser.snapshot()
+        state = self.tracker.update(raw, origin=info.origin, header=info.header())
+        self.logger.info("Page: %s", info.log_line())
+        if state.mode == "full":
+            self.last_stats.full_trees += 1
+        else:
+            self.last_stats.diff_trees += 1
+        self.logger.info("Screen: %s", state.describe())
+        return info, state
+
+    def _plan(self, goal: str) -> list[str]:
+        system, user = build_planner_prompt(goal)
+        try:
+            result = self.model.complete_json(system, user, self.model.settings.planner_model)
+            plan = [str(step).strip() for step in result.get("plan", []) if str(step).strip()]
+            if not plan:
+                raise ValueError
+            plan = plan[:10]
+            self.last_stats.planner_calls += 1
+            call = self.model.last_call
+            if call:
+                self._count_call(call)
+                self.logger.info("Model: planner call %.2fs%s",
+                                 call.seconds, self._call_usage(call))
+            return plan
+        except (ModelError, ValueError) as exc:
+            if isinstance(exc, ModelError) and exc.fatal:
+                raise
+            self.logger.warning("Could not create a usable plan; using the goal as a one-step plan.")
+            return [goal]
+
+    def _count_call(self, call) -> None:
+        if call.prompt_tokens is not None:
+            self.last_stats.prompt_tokens += call.prompt_tokens
+        if call.completion_tokens is not None:
+            self.last_stats.completion_tokens += call.completion_tokens
+        if call.prompt_tokens is not None or call.completion_tokens is not None:
+            self.last_stats.token_usage_reported = True
+
+    def _call_usage(self, call) -> str:
+        parts = []
+        if call.prompt_tokens is not None:
+            parts.append(f"{call.prompt_tokens} prompt tokens")
+        if call.completion_tokens is not None:
+            parts.append(f"{call.completion_tokens} completion tokens")
+        return (" | " + " | ".join(parts)) if parts else ""
+
+    def run(self, goal: str) -> RunResult:
+        started = self.clock()
+        self.last_stats = RunStats(elapsed=0)
+        self.tracker.reset()
+        self.visited_hosts = set()
+        self.risky_approved = False
+        self.last_run = RunRecord("failed", goal, [goal], [], self.settings.start_url)
+        history: list[str] = []
+        consecutive_errors = 0
+        plan_index = 0
+        repeat_signature = ""
+        repeat_count = 0
+        handoffs = 0
+
+        try:
+            if self.settings.start_url:
+                try:
+                    self.browser.goto(self.settings.start_url)
+                    self.browser.wait_for_settle()
+                except BrowserError as exc:
+                    if exc.fatal:
+                        raise
+                    self.logger.warning("Could not open START_URL: %s", exc)
+                    if hasattr(exc, "fatal") and exc.fatal:
+                        raise
+            self.logger.info("Goal: %s", goal)
+            plan = self._plan(goal)
+            self.last_run.plan = plan
+            self.logger.info("Plan:")
+            for index, step in enumerate(plan, 1):
+                self.logger.info("  %d. %s", index, step)
+
+            executor = ActionExecutor(self.browser, self.tracker,
+                                      self.settings.read_text_limit, self.sleep)
+            for step_number in range(1, self.settings.max_steps + 1):
+                self.last_stats.steps = step_number
+                current_step = plan[plan_index] if plan_index < len(plan) else "Finish the goal"
+                self.logger.info("Step %d/%d | plan step %d/%d: %s",
+                                 step_number, self.settings.max_steps,
+                                 plan_index + 1, len(plan), current_step)
+                read_started = self.clock()
+                try:
+                    info, state = self._observe()
+                except BrowserError as exc:
+                    if exc.fatal:
+                        raise
+                    consecutive_errors += 1
+                    self.logger.warning("Could not read the page: %s", exc)
+                    if consecutive_errors >= 4:
+                        return self._finish(started, "failed", consecutive_errors,
+                                            "Screen reading failed repeatedly.", history)
+                    self.sleep(1)
+                    continue
+                read_time = self.clock() - read_started
+                host = host_of(info.url)
+                if host:
+                    self.visited_hosts.add(host)
+                user = build_agent_user_prompt(
+                    goal, plan, plan_index, history, state.prompt_text,
+                    confirmed=self.risky_approved
+                )
+                model_started = self.clock()
+                try:
+                    data = self.model.complete_json(
+                        build_agent_prompt(self.settings.stuck_threshold),
+                        user,
+                        self.model.settings.agent_model
+                    )
+                    self.last_stats.agent_calls += 1
+                    call = self.model.last_call
+                    if call:
+                        self._count_call(call)
+                        self.logger.info("Model: agent call %.2fs%s",
+                                         call.seconds, self._call_usage(call))
+                    action = parse_action(data)
+                except ModelError as exc:
+                    if exc.fatal:
+                        return self._finish(started, "failed", step_number, str(exc), history)
+                    consecutive_errors += 1
+                    history.append(f"{step_number}. model -> FAILED: {exc}")
+                    if consecutive_errors >= 4:
+                        return self._finish(started, "failed", step_number, str(exc), history)
+                    continue
+                except ActionError as exc:
+                    consecutive_errors += 1
+                    history.append(f"{step_number}. invalid reply -> FAILED: {exc}")
+                    self.logger.warning("Result: FAILED %s", exc)
+                    if consecutive_errors >= 4:
+                        return self._finish(started, "failed", step_number, str(exc), history)
+                    continue
+
+                if action.action == "done":
+                    return self._finish(started, "completed", step_number,
+                                        action.summary or "Goal completed.", history)
+                if action.action == "stuck":
+                    reason = action.reason or "The agent is stuck."
+                    handoff_terms = ["login", "sign-in", "captcha", "two-factor", "2fa",
+                                     "verification code", "verify you", "not a robot", "one-time code"]
+                    if (handoffs < 3 and self.settings.human_handoff and not self.browser.headless and
+                        any(term in reason.lower() for term in handoff_terms)):
+                        message = f"! Phil Web needs your help: {reason}\n"
+                        message += "  Finish it in the browser window, then press Enter to continue (or type 'stop' to end the task)."
+                        if self.handoff and self.handoff(message):
+                            handoffs += 1
+                            history.append(f"{step_number}. manual step -> OK: the user completed a step by hand")
+                            consecutive_errors = 0
+                            continue
+                        return self._finish(started, "stuck", step_number, reason, history)
+                    if any(term in reason.lower() for term in handoff_terms) and self.browser.headless:
+                        reason += " (Run without --headless so you can complete this step by hand.)"
+                    return self._finish(started, "stuck", step_number, reason, history)
+                if action.action == "confirm":
+                    if self.settings.confirm_risky:
+                        allowed = bool(self.confirm and self.confirm(
+                            f"Phil Web asks: {action.summary}"
+                        ))
+                        if not allowed:
+                            return self._finish(started, "aborted", step_number,
+                                                "Confirmation declined.", history)
+                    self.risky_approved = True
+                    continue
+
+                unchanged = not state.changed
+                if action.action != "wait":
+                    if action.signature == repeat_signature and unchanged:
+                        repeat_count += 1
+                    else:
+                        repeat_signature = action.signature
+                        repeat_count = 1 if unchanged else 0
+                    if repeat_count > self.settings.stuck_threshold:
+                        message = f"Repeated '{action.summary_line()}' more than {self.settings.stuck_threshold} times without the page changing."
+                        return self._finish(started, "stuck", step_number, message, history)
+
+                target_node = self.tracker.find(action.target or "", climb=True) if action.target else None
+                if not self._risky_gate(action, target_node):
+                    return self._finish(started, "aborted", step_number, "Confirmation declined.", history)
+                if not self._visited_gates(action, target_node):
+                    return self._finish(started, "aborted", step_number, "Confirmation declined.", history)
+
+                origin_before = info.origin
+                expectation_keys = self.tracker.expectation_keys(target_node) if target_node else []
+                action_started = self.clock()
+                try:
+                    result = executor.execute(action)
+                except BrowserError as exc:
+                    if exc.fatal:
+                        return self._finish(started, "failed", step_number, str(exc), history)
+                    result = type("Result", (), {"ok": False, "detail": str(exc), "sensitive": False})()
+                action_time = self.clock() - action_started
+                detail = result.detail
+                mask = getattr(result, "sensitive", False)
+                if action.action == "read_text":
+                    self.last_run.read_text_used = True
+                if getattr(result, "ok", False):
+                    consecutive_errors = 0
+                    if getattr(result, "sensitive", False):
+                        self.last_run.typed_secret = True
+                    self.last_run.steps.append(RecordedStep(
+                        action.as_dict(), expectation_keys, origin_before, action.plan_step_done
+                    ))
+                    history.append(f"{step_number}. {json.dumps(action.as_dict(), ensure_ascii=False)} -> OK: {detail[:300]}")
+                    self.logger.info("Action: %s", action.summary_line(mask_text=mask))
+                    self.logger.info("Result: %s", detail)
+                    if action.plan_step_done:
+                        if plan_index < len(plan):
+                            plan_index += 1
+                        if plan_index >= len(plan):
+                            self.last_run.status = "completed"
+                            return self._finish(started, "completed", step_number,
+                                                "All plan steps completed.", history)
+                        self.logger.info("Plan step done. Next: %d/%d %s",
+                                         plan_index + 1, len(plan), plan[plan_index])
+                    settle_started = self.clock()
+                    self.browser.wait_for_settle()
+                    settle_time = self.clock() - settle_started
+                else:
+                    consecutive_errors += 1
+                    history.append(f"{step_number}. {action.signature} -> FAILED: {detail[:300]}")
+                    self.logger.warning("Result: FAILED %s", detail)
+                    settle_time = 0
+                    if consecutive_errors >= 4:
+                        return self._finish(started, "failed", step_number, detail, history)
+                model_time = self.clock() - model_started
+                self.logger.info("Timing: read %.2fs | model %.2fs | action %.2fs | settle %.2fs",
+                                 read_time, model_time, action_time, settle_time)
+            return self._finish(started, "max_steps", self.settings.max_steps,
+                                f"Stopped after {self.settings.max_steps} steps without finishing. Raise MAX_STEPS in .env to allow more.",
+                                history)
+        except KeyboardInterrupt:
+            self.logger.info("Interrupted by user.")
+            return self._finish(started, "aborted", self.last_stats.steps,
+                                "Interrupted by user.", history)
+        except BrowserError as exc:
+            return self._finish(started, "failed", self.last_stats.steps, str(exc), history)
+
+    def _finish(self, started: float, status: str, steps: int, message: str,
+                history: list[str]) -> RunResult:
+        self.last_stats.elapsed = self.clock() - started
+        self.last_stats.steps = steps
+        self.last_run.status = status
+        self._log_summary(status)
+        return RunResult(status, steps, message)
+
+    def _log_summary(self, status: str) -> None:
+        stats = self.last_stats
+        if stats.token_usage_reported:
+            tokens = f"{stats.prompt_tokens + stats.completion_tokens:,} ({stats.prompt_tokens:,} prompt, {stats.completion_tokens:,} completion)"
+        else:
+            tokens = "not reported"
+        self.logger.info(
+            "Run summary: status=%s | time=%.1fs | steps=%d | model calls=%d "
+            "(planner %d, agent %d) | trees: %d full, %d diff | tokens: %s | shortcut: %s",
+            status, stats.elapsed, stats.steps,
+            stats.planner_calls + stats.agent_calls, stats.planner_calls, stats.agent_calls,
+            stats.full_trees, stats.diff_trees, tokens,
+            stats.shortcut_replay or "none",
+        )
+
+    def replay(self, shortcut: dict) -> RunResult:
+        name = shortcut["name"]
+        steps = shortcut["steps"]
+        started = self.clock()
+        self.last_stats = RunStats(elapsed=0)
+        self.last_stats.shortcut_replay = f"'{name}' (0 steps replayed)"
+        self.tracker.reset()
+        self.visited_hosts = set()
+        self.risky_approved = False
+        self.last_run = RunRecord("completed", shortcut["goal"], shortcut["plan"], [],
+                                  shortcut.get("start_url"))
+        self.logger.info("Replaying shortcut '%s' (%d steps)", name, len(steps))
+
+        try:
+            if shortcut.get("start_url"):
+                self.browser.goto(shortcut["start_url"])
+                self.browser.wait_for_settle()
+            history = []
+            replayed = 0
+            for index, recorded in enumerate(steps, 1):
+                try:
+                    info, state = self._observe()
+                except BrowserError as exc:
+                    return self._fallback_from_replay(
+                        shortcut, history, replayed, index, len(steps),
+                        f"page could not be read ({exc})", started
+                    )
+                action = parse_action(recorded["action"])
+                match = 1.0
+                origin_ok = True
+                if action.action not in {"goto", "back", "forward", "reload"}:
+                    expected = recorded.get("expects") or []
+                    if expected:
+                        present = sum(1 for key in expected if key in self.tracker.current_keys())
+                        match = present / len(expected)
+                    recorded_origin = recorded.get("origin", "")
+                    origin_ok = (not recorded_origin or not info.origin or
+                                 recorded_origin == info.origin)
+                else:
+                    match = 1.0
+                self.logger.info("Replay step %d/%d: %s | match %d%% (%d/%d)",
+                                 index, len(steps), action.summary_line(),
+                                 round(match * 100),
+                                 round(match * len(recorded.get("expects", []) or [])),
+                                 len(recorded.get("expects", []) or []))
+                if match < self.settings.shortcut_overlap or not origin_ok:
+                    self.logger.warning(
+                        "Shortcut stopped at step %d: only %d%% of the expected elements are on the page (need %d%%). "
+                        "Handing over to the AI to finish the task.",
+                        index, round(match * 100), round(self.settings.shortcut_overlap * 100)
+                    )
+                    return self._continue_normal_after_replay(
+                        shortcut, history, replayed, plan_done_replayed=(
+                            sum(1 for step in steps[:replayed] if step.get("planStepDone"))
+                        )
+                    )
+
+                target_node = self.tracker.find(action.target or "", climb=True) if action.target else None
+                if not self._risky_gate(action, target_node):
+                    return self._finish(started, "aborted", replayed,
+                                        "Confirmation declined.", history)
+                executor = ActionExecutor(self.browser, self.tracker,
+                                          self.settings.read_text_limit, self.sleep)
+                try:
+                    result = executor.execute(action)
+                except BrowserError as exc:
+                    if exc.fatal:
+                        return self._finish(started, "failed", replayed, str(exc), history)
+                    result = type("Result", (), {"ok": False, "detail": str(exc), "sensitive": False})()
+                if not getattr(result, "ok", False):
+                    self.logger.warning(
+                        "Shortcut stopped at step %d: action failed. Handing over to the AI to finish the task.",
+                        index
+                    )
+                    return self._continue_normal_after_replay(
+                        shortcut, history, replayed,
+                        sum(1 for step in steps[:replayed] if step.get("planStepDone"))
+                    )
+                replayed += 1
+                history.append(f"{replayed}. {json.dumps(action.as_dict(), ensure_ascii=False)} -> OK: {result.detail[:300]}")
+                self.last_run.steps.append(RecordedStep(
+                    action.as_dict(), recorded.get("expects", []),
+                    recorded.get("origin", ""), bool(recorded.get("planStepDone"))
+                ))
+                if index < len(steps):
+                    self.sleep(self.settings.stabilize_delay)
+            self.last_stats.shortcut_replay = f"'{name}' ({replayed} steps replayed)"
+            self.last_run.status = "completed"
+            return self._finish(started, "completed", replayed,
+                                f"Replayed shortcut '{name}' ({replayed} steps, no model calls).",
+                                history)
+        except KeyboardInterrupt:
+            return self._finish(started, "aborted", replayed if 'replayed' in locals() else 0,
+                                "Interrupted by user.", [])
+
+    def _fallback_from_replay(self, shortcut, history, replayed, index, total, reason, started):
+        self.logger.warning(
+            "Shortcut stopped at step %d: %s. Handing over to the AI to finish the task.",
+            index, reason
+        )
+        return self._continue_normal_after_replay(
+            shortcut, history, replayed,
+            sum(1 for step in shortcut["steps"][:replayed] if step.get("planStepDone"))
+        )
+
+    def _continue_normal_after_replay(self, shortcut, history, replayed, plan_done_replayed):
+        self.last_stats.shortcut_replay = f"'{shortcut['name']}' ({replayed} steps replayed)"
+        result = self.run(shortcut["goal"])
+        result.steps += replayed
+        self.last_stats.steps = result.steps
+        return result
