@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "phil-web"
 version = "0.1.0"
@@ -9,7 +13,11 @@ dependencies = [
     "playwright",
     "python-dotenv",
     "rich",
+    "tiktoken",
 ]
+
+[project.scripts]
+phil-web = "main:main"
 
 [dependency-groups]
 dev = [
@@ -17,7 +25,16 @@ dev = [
 ]
 
 [tool.uv]
-package = false
+package = true
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+include = ["phil_web*"]
+
+[tool.setuptools.package-data]
+phil_web = ["snapshot.js", "skills/phil-web/SKILL.md"]
 
 [tool.ruff]
 line-length = 110

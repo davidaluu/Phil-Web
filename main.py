@@ -9,14 +9,15 @@ import platform
 import sys
 import time
 import traceback
+from importlib.resources import files
 
 from phil_web import __version__
+from phil_web.agent import Agent
+from phil_web.browser import Browser, BrowserError
 from phil_web.config import ConfigError, load_settings
 from phil_web.log import setup_logging
-from phil_web.browser import Browser, BrowserError
-from phil_web.model import ModelClient
-from phil_web.agent import Agent
-from phil_web.shortcuts import ShortcutStore, ShortcutError
+from phil_web.model import ModelClient, ModelError
+from phil_web.shortcuts import ShortcutError, ShortcutStore
 from phil_web.timing import run_timed
 
 
@@ -95,7 +96,14 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--delete", metavar="NAME")
     value.add_argument("--no-banner", action="store_true")
     value.add_argument("--version", action="store_true")
+    value.add_argument("--check-model", action="store_true",
+                       help="Check model-server connectivity, model availability, and JSON inference")
     return value
+
+
+def print_skill() -> None:
+    content = files("phil_web").joinpath("skills/phil-web/SKILL.md").read_text(encoding="utf-8")
+    sys.stdout.write(content)
 
 
 def apply_overrides(settings, args):
@@ -137,13 +145,25 @@ def main() -> int:
     if args.version:
         print(__version__)
         return 0
-    needs_api = not (args.list_shortcuts or args.delete)
+    if args.task == ["skill"]:
+        print_skill()
+        return 0
+    needs_api = args.check_model or not (args.list_shortcuts or args.delete)
     try:
         settings = load_settings(require_api_key=needs_api)
         settings = apply_overrides(settings, args)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    if args.check_model:
+        try:
+            models = ModelClient(settings).check_connection()
+        except ModelError as exc:
+            print(f"Model check failed: {exc}", file=sys.stderr)
+            return 4
+        print(f"Model connection and JSON inference verified: {', '.join(models)}")
+        return 0
 
     store = ShortcutStore(settings.shortcuts_dir)
     if args.list_shortcuts:

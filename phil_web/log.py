@@ -11,7 +11,9 @@ from rich.logging import RichHandler
 class SecretFilter(logging.Filter):
     def __init__(self, secrets: list[str] | None = None) -> None:
         super().__init__()
-        self.secrets = [item for item in (secrets or []) if len(item) >= 8]
+        supplied_secrets = secrets or []
+        self.api_key = supplied_secrets[0] if supplied_secrets else ""
+        self.secrets = [item for item in supplied_secrets[1:] if len(item) >= 8]
 
     def add_secret(self, secret: str) -> None:
         if secret and len(secret) >= 8 and secret not in self.secrets:
@@ -19,7 +21,7 @@ class SecretFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = str(record.getMessage())
-        for secret in self.secrets:
+        for secret in ([self.api_key] if self.api_key else []) + self.secrets:
             message = message.replace(secret, "***")
         record.msg = message
         record.args = ()

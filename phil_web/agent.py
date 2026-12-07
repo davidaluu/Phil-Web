@@ -9,10 +9,14 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .actions import Action, ActionExecutor, ActionError, parse_action
+from .actions import Action, ActionError, ActionExecutor, parse_action
 from .browser import BrowserError
-from .model import ModelError
-from .prompts import build_agent_prompt, build_agent_user_prompt, build_planner_prompt
+from .model import INPUT_TOKEN_CATEGORIES, ModelError
+from .prompts import (
+    build_agent_prompt,
+    build_agent_user_prompt_parts,
+    build_planner_prompt,
+)
 from .safety import host_of, origin_of, risky_word
 from .screen import ScreenTracker
 from .shortcuts import RecordedStep, RunRecord
@@ -38,7 +42,15 @@ class RunStats:
     diff_trees: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    total_tokens: int = 0
     token_usage_reported: bool = False
+    provider_prompt_calls: int = 0
+    provider_completion_calls: int = 0
+    provider_total_calls: int = 0
+    input_token_estimates: dict[str, int] = field(
+        default_factory=lambda: dict.fromkeys(INPUT_TOKEN_CATEGORIES, 0)
+    )
+    input_token_estimate_methods: set[str] = field(default_factory=set)
     elapsed: float = 0.0
     shortcut_replay: str = ""
 
@@ -122,17 +134,28 @@ class Agent:
     def _plan(self, goal: str) -> list[str]:
         system, user = build_planner_prompt(goal)
         try:
-            result = self.model.complete_json(system, user, self.model.settings.planner_model)
-            plan = [str(step).strip() for step in result.get("plan", []) if str(step).strip()]
-            if not plan:
-                raise ValueError
-            plan = plan[:10]
+            categories = {
+                "full_ui_tree": "",
+                "ui_diff": "",
+                "conversation_history": user,
+                "agent_overhead": system,
+            }
+            result = self.model.complete_json(
+                system,
+                user,
+                self.model.settings.planner_model,
+                token_categories=categories,
+            )
             self.last_stats.planner_calls += 1
             call = self.model.last_call
             if call:
                 self._count_call(call)
                 self.logger.info("Model: planner call %.2fs%s",
                                  call.seconds, self._call_usage(call))
+            plan = [str(step).strip() for step in result.get("plan", []) if str(step).strip()]
+            if not plan:
+                raise ValueError
+            plan = plan[:10]
             return plan
         except (ModelError, ValueError) as exc:
             if isinstance(exc, ModelError) and exc.fatal:
@@ -143,18 +166,52 @@ class Agent:
     def _count_call(self, call) -> None:
         if call.prompt_tokens is not None:
             self.last_stats.prompt_tokens += call.prompt_tokens
+            self.last_stats.provider_prompt_calls += 1
         if call.completion_tokens is not None:
             self.last_stats.completion_tokens += call.completion_tokens
-        if call.prompt_tokens is not None or call.completion_tokens is not None:
+            self.last_stats.provider_completion_calls += 1
+        if call.total_tokens is not None:
+            self.last_stats.total_tokens += call.total_tokens
+            self.last_stats.provider_total_calls += 1
+        if any(value is not None for value in (
+            call.prompt_tokens, call.completion_tokens, call.total_tokens
+        )):
             self.last_stats.token_usage_reported = True
+        for category, count in call.input_token_estimates.items():
+            if category in self.last_stats.input_token_estimates:
+                self.last_stats.input_token_estimates[category] += count
+        if call.input_token_estimate_method:
+            self.last_stats.input_token_estimate_methods.add(
+                call.input_token_estimate_method
+            )
 
     def _call_usage(self, call) -> str:
-        parts = []
-        if call.prompt_tokens is not None:
-            parts.append(f"{call.prompt_tokens} prompt tokens")
-        if call.completion_tokens is not None:
-            parts.append(f"{call.completion_tokens} completion tokens")
-        return (" | " + " | ".join(parts)) if parts else ""
+        provider_usage = (
+            "provider tokens: "
+            f"prompt={self._format_tokens(call.prompt_tokens)}, "
+            f"completion={self._format_tokens(call.completion_tokens)}, "
+            f"total={self._format_tokens(call.total_tokens)}"
+        )
+        estimates = self._format_input_estimates(
+            call.input_token_estimates,
+            call.input_token_estimate_method,
+        )
+        return f" | {provider_usage} | {estimates}"
+
+    @staticmethod
+    def _format_tokens(value: int | None) -> str:
+        return f"{value:,}" if value is not None else "not reported"
+
+    @staticmethod
+    def _format_input_estimates(
+        estimates: dict[str, int], method: str | None
+    ) -> str:
+        categories = ", ".join(
+            f"{INPUT_TOKEN_CATEGORIES[key]}={estimates.get(key, 0):,}"
+            for key in INPUT_TOKEN_CATEGORIES
+        )
+        method_label = method or "unavailable"
+        return f"estimated input breakdown ({method_label}): {categories}"
 
     def run(self, goal: str) -> RunResult:
         started = self.clock()
@@ -213,16 +270,24 @@ class Agent:
                 host = host_of(info.url)
                 if host:
                     self.visited_hosts.add(host)
-                user = build_agent_user_prompt(
+                user, conversation_history = build_agent_user_prompt_parts(
                     goal, plan, plan_index, history, state.prompt_text,
                     confirmed=self.risky_approved
                 )
                 model_started = self.clock()
                 try:
+                    system = build_agent_prompt(self.settings.stuck_threshold)
+                    token_categories = {
+                        "full_ui_tree": state.prompt_text if state.mode == "full" else "",
+                        "ui_diff": state.prompt_text if state.mode == "diff" else "",
+                        "conversation_history": conversation_history,
+                        "agent_overhead": system,
+                    }
                     data = self.model.complete_json(
-                        build_agent_prompt(self.settings.stuck_threshold),
+                        system,
                         user,
-                        self.model.settings.agent_model
+                        self.model.settings.agent_model,
+                        token_categories=token_categories,
                     )
                     self.last_stats.agent_calls += 1
                     call = self.model.last_call
@@ -279,7 +344,8 @@ class Agent:
                     continue
 
                 unchanged = not state.changed
-                if action.action != "wait":
+                is_scroll = action.action in {"scroll_forward", "scroll_backward"}
+                if action.action != "wait" and not is_scroll:
                     if action.signature == repeat_signature and unchanged:
                         repeat_count += 1
                     else:
@@ -307,6 +373,24 @@ class Agent:
                 action_time = self.clock() - action_started
                 detail = result.detail
                 mask = getattr(result, "sensitive", False)
+                if is_scroll:
+                    if getattr(result, "progressed", False):
+                        repeat_signature = action.signature
+                        repeat_count = 0
+                    elif getattr(result, "scroll_boundary", False):
+                        if action.signature == repeat_signature:
+                            repeat_count += 1
+                        else:
+                            repeat_signature = action.signature
+                            repeat_count = 1
+                        if repeat_count > self.settings.stuck_threshold:
+                            return self._finish(
+                                started,
+                                "stuck",
+                                step_number,
+                                f"Repeated '{action.summary_line()}' after verifying the page and available nested containers could not scroll.",
+                                history,
+                            )
                 if action.action == "read_text":
                     self.last_run.read_text_used = True
                 if getattr(result, "ok", False):
@@ -362,15 +446,27 @@ class Agent:
     def _log_summary(self, status: str) -> None:
         stats = self.last_stats
         if stats.token_usage_reported:
-            tokens = f"{stats.prompt_tokens + stats.completion_tokens:,} ({stats.prompt_tokens:,} prompt, {stats.completion_tokens:,} completion)"
+            provider_tokens = (
+                f"provider tokens: prompt={self._format_tokens(stats.prompt_tokens) if stats.provider_prompt_calls else 'not reported'}, "
+                f"completion={self._format_tokens(stats.completion_tokens) if stats.provider_completion_calls else 'not reported'}, "
+                f"total={self._format_tokens(stats.total_tokens) if stats.provider_total_calls else 'not reported'}"
+            )
         else:
-            tokens = "not reported"
+            provider_tokens = "provider tokens: not reported"
+        estimate_method = (
+            ", ".join(sorted(stats.input_token_estimate_methods))
+            if stats.input_token_estimate_methods else "unavailable"
+        )
+        input_estimates = self._format_input_estimates(
+            stats.input_token_estimates,
+            estimate_method,
+        )
         self.logger.info(
             "Run summary: status=%s | time=%.1fs | steps=%d | model calls=%d "
-            "(planner %d, agent %d) | trees: %d full, %d diff | tokens: %s | shortcut: %s",
+            "(planner %d, agent %d) | trees: %d full, %d diff | %s | %s | shortcut: %s",
             status, stats.elapsed, stats.steps,
             stats.planner_calls + stats.agent_calls, stats.planner_calls, stats.agent_calls,
-            stats.full_trees, stats.diff_trees, tokens,
+            stats.full_trees, stats.diff_trees, provider_tokens, input_estimates,
             stats.shortcut_replay or "none",
         )
 

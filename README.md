@@ -1,9 +1,13 @@
 # Phil Web
 
+**An AI agent that uses a real browser to get things done.**
+
+Phil Web turns natural-language instructions into browser actions. Give it a goal, and it navigates websites, interacts with page elements, and works through multi-step tasks in Chromium.
+
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Phil Web is a terminal-based AI agent that operates a visible Chromium browser. It takes a goal in plain English, reads a compact text description of the page, asks an OpenAI-compatible model for one action, and repeats until the task is done or blocked.
+Looking for the Android version? See [Phil](https://github.com/davidaluu/Phil).
 
 ## Why Phil Web?
 
@@ -21,19 +25,23 @@ plan -> look -> decide -> act -> wait for the page to settle
   +---------------------- repeat ------------------+
 ```
 
-## Get started
+## Installation from GitHub
 
-Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/getting-started/installation/), Chromium, and an API key for an OpenAI-compatible model provider.
+Official repository: [https://github.com/davidaluu/Phil-Web](https://github.com/davidaluu/Phil-Web)
 
-From the project directory:
+Prerequisites: Git, Python 3.10 or newer, [uv](https://docs.astral.sh/uv/getting-started/installation/), and either an API key for an authenticated provider or a running local model server. Chromium is installed in the setup below.
 
 ```bash
+git clone https://github.com/davidaluu/Phil-Web.git
+cd Phil-Web
 uv sync
 uv run playwright install chromium
 cp .env.example .env
 ```
 
-On Windows, copy the template with PowerShell's `Copy-Item .env.example .env` or Command Prompt's `copy .env.example .env`. Set `API_KEY` in `.env` before running. For a different provider or model, set `API_BASE_URL` and `MODEL_NAME`; the available settings and defaults are listed in [.env.example](.env.example).
+On Windows, use `Copy-Item .env.example .env` in PowerShell or `copy .env.example .env` in Command Prompt instead of the `cp` command. Open the new `.env` file and configure `API_KEY` for an authenticated provider; it can be blank for a local server that does not require authentication. For a different provider or model, set `API_BASE_URL` and `MODEL_NAME`; available settings and defaults are listed in [.env.example](.env.example).
+
+## First run
 
 Start the interactive prompt:
 
@@ -50,10 +58,85 @@ Search Wikipedia for the Eiffel Tower and tell me how tall it is
 Or run a single task directly:
 
 ```bash
-uv run python main.py "open example.com and tell me the page title"
+uv run python main.py "Search for something on the web"
 ```
 
 By default, Phil Web opens a visible Chromium window. Use `--headless` to run without one. To install development tools, run `uv sync --group dev`; after changing dependencies, run `uv lock` and check it with `uv lock --check`.
+
+## Local AI Model Support
+
+Phil Web can connect to Ollama, LM Studio, and other servers that provide an OpenAI-compatible chat completions API. The server must be running and the selected model must be installed or loaded before you start a task.
+
+### Ollama
+
+Install Ollama, download a model, and check its exact name with `ollama list`:
+
+```bash
+ollama pull qwen2.5:7b
+ollama list
+```
+
+In `.env`, use the model identifier shown by `ollama list`:
+
+```dotenv
+API_KEY=
+API_BASE_URL=http://localhost:11434/v1
+MODEL_NAME=qwen2.5:7b
+PLANNER_MODEL_NAME=
+AGENT_MODEL_NAME=
+```
+
+### LM Studio
+
+Download a model in LM Studio, load it, and start its local server from the **Local Server** tab. LM Studio commonly serves its OpenAI-compatible API at port `1234`:
+
+```dotenv
+API_KEY=
+API_BASE_URL=http://localhost:1234/v1
+MODEL_NAME=your-loaded-model-name
+PLANNER_MODEL_NAME=
+AGENT_MODEL_NAME=
+```
+
+Use the model identifier displayed by LM Studio. If `PLANNER_MODEL_NAME` or `AGENT_MODEL_NAME` is set, that model must also be available from the same server; otherwise leave both blank to use `MODEL_NAME` for both roles.
+
+For another local server, set `API_BASE_URL` to its OpenAI-compatible API root and `MODEL_NAME` to the exact model ID it reports. Local endpoints that do not require authentication can use an empty `API_KEY`; if your server requires authentication, put its key in `API_KEY`. Keep credentials out of task prompts and logs.
+
+### Verify the connection
+
+With the server running and model installed or loaded, run:
+
+```bash
+uv run python main.py --check-model
+```
+
+For a global CLI installation, use `phil-web --check-model`. Phil Web checks the server's model list and sends a small inference request for each configured planner and agent model. A successful HTTP connection alone is not considered a pass.
+
+Phil Web is text-first: it expects a model that follows instructions and returns valid JSON action responses. It does not currently use API tool/function calling or screenshot-based vision, so those capabilities are not required. If the server rejects JSON response mode, set `JSON_MODE=false` in `.env` and rerun the check. If a model is missing from the server list, confirm its exact identifier and load or install it first. A connection-refused error means the server is stopped or `API_BASE_URL` is incorrect. Passing the check validates connectivity and structured JSON inference, but a short read-only browser task is still the best way to assess how well a model handles multi-step instructions.
+
+## Use Phil Web through an AI coding agent
+
+Install the standalone CLI and its Chromium browser:
+
+```bash
+uv tool install --upgrade --from git+https://github.com/davidaluu/Phil-Web.git phil-web
+uv tool run --from git+https://github.com/davidaluu/Phil-Web.git playwright install chromium
+```
+
+`phil-web skill` prints the bundled Agent Skill. Register it by redirecting that output into the skill directory supported by your coding agent. For example, for Codex:
+
+```bash
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/phil-web"
+phil-web skill > "${CODEX_HOME:-$HOME/.codex}/skills/phil-web/SKILL.md"
+```
+
+Other agents use different locations; see the registration instructions in [install.md](install.md).
+
+Copy this prompt into your coding agent:
+
+> Install or upgrade Phil Web from `https://github.com/davidaluu/Phil-Web` using uv. Register its skill by running `phil-web skill` and saving the output as `SKILL.md` in the skill directory supported by this agent. Read the Phil Web [onboarding guide](onboarding.md) and follow it to help me configure and verify the CLI. Never ask me to paste an API key or credential into chat; show me how to enter it in the local configuration file. If installation, setup, or the test task fails, consult the [installation and troubleshooting guide](install.md). Ask before any consequential browser action.
+
+The onboarding and installation guides are also available from the [GitHub repository](https://github.com/davidaluu/Phil-Web). A global install reads the per-user configuration file described in [install.md](install.md), so cloning the repository is not required for ongoing use.
 
 ## Using the application
 
@@ -61,6 +144,7 @@ Useful command-line options:
 
 | Command | Purpose |
 |---|---|
+| `phil-web "your goal"` | Run a task with the installed CLI |
 | `uv run python main.py` | Start interactive mode |
 | `uv run python main.py "your goal"` | Run one task |
 | `uv run python main.py --headless "your goal"` | Run without a visible window |
@@ -68,6 +152,16 @@ Useful command-line options:
 | `uv run python main.py --list-shortcuts` | List shortcuts |
 
 Interactive commands include `save <name>`, `list`, `run <number or name>`, `delete <number or name>`, `help`, and `exit`. A task duration is printed after every task, including failures.
+
+### Understanding token usage in logs
+
+Each model-call log and the final run summary report provider-reported prompt, completion, and total tokens separately from an **estimated input breakdown**:
+
+- **Full UI trees** and **UI diffs** show the estimated input tokens for the current browser observation.
+- **Conversation history** includes the goal, plan, and recent actions and results.
+- **Agent overhead** includes system instructions and the action schema sent with the request.
+
+The breakdown uses `tiktoken`'s model-specific encoding when available. For unrecognized model names it falls back to `cl100k_base`; if tokenization is unavailable, it uses a UTF-8-bytes estimate. These category counts are estimates, not provider usage: model-specific chat framing and tokenizer differences mean they may not add up to the provider-reported prompt total.
 
 Shortcuts store actions and ordinary typed text in plain text. They cannot be saved if the run typed into a secret field or used `read_text`. See the [shortcut guide](examples/shortcuts/README.md).
 

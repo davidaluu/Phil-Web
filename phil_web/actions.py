@@ -78,6 +78,8 @@ class ExecutionResult:
     ok: bool
     detail: str
     sensitive: bool = False
+    progressed: bool | None = None
+    scroll_boundary: bool | None = None
 
 
 class ActionExecutor:
@@ -128,9 +130,19 @@ class ActionExecutor:
                 return ExecutionResult(True, self.browser.press_key(action.key or ""))
             if action.action in {"scroll_forward", "scroll_backward"}:
                 node = self.tracker.find(action.target or "", climb=False) if action.target else None
-                return ExecutionResult(True, self.browser.scroll(
-                    node.ref if node else None, action.amount, action.action == "scroll_forward"
-                ))
+                scrollable = node if node and node.scrollable else None
+                outcome = self.browser.scroll(
+                    scrollable.ref if scrollable else None,
+                    action.amount,
+                    action.action == "scroll_forward",
+                    target=action.target if action.target and not scrollable else None,
+                )
+                return ExecutionResult(
+                    True,
+                    outcome.message,
+                    progressed=outcome.moved or outcome.target_found,
+                    scroll_boundary=outcome.boundary,
+                )
             if action.action == "goto":
                 return ExecutionResult(True, self.browser.goto(action.url or ""))
             if action.action == "back":

@@ -83,6 +83,7 @@ Page tree format:
 - One element per line, indented to show nesting: [Role] "text" content-desc: "accessible name" id:element-id href:site/path (traits)
 - Text boxes show their current content as the text. Passwords are always hidden
 - Only elements visible in the browser window are listed. Use scroll to reveal more
+- The header reports document and nested-container scroll positions; a scroll can move even if page text does not change
 - When several elements share the same id or text, the second is marked #2, the third #3, and so on. Target them as "id#2"
 - A diff lists ADDED (+), REMOVED (-) and CHANGED (~) elements since your last action. Elements not mentioned are unchanged
 
@@ -99,8 +100,8 @@ TEXT AND FORM ACTIONS:
 - { "action": "select_option", "target": "id or text of the select", "value": "option to choose" }
 
 SCROLL ACTIONS:
-- { "action": "scroll_forward", "target": "id or text of a scrollable element", "amount": 0.5 }
-- { "action": "scroll_backward", "target": "id or text of a scrollable element", "amount": 0.5 }
+- { "action": "scroll_forward", "target": "optional target text or scrollable element", "amount": 0.5 }
+- { "action": "scroll_backward", "target": "optional target text or scrollable element", "amount": 0.5 }
 
 NAVIGATION ACTIONS:
 - { "action": "goto", "url": "https://example.com" }
@@ -130,9 +131,13 @@ Rules:
 - Dismiss cookie banners and pop-ups before continuing
 - If the page is still loading or the tree looks empty, use wait
 - Use read_text when you need page content beyond the tree
+- Before blind scrolling, use the requested element's text or accessible name as the scroll target; Phil Web searches the DOM and scrolls a found off-screen target into view
+- If the target is not found, scroll by a substantial viewport fraction and inspect the next observation; use a larger amount when little relevant content appears and a smaller amount when getting close
+- For nested scrolling, target a visible element marked scrollable; if a scroll reports no movement, try another relevant container or direction instead of repeating it
 - Expand collapsed menus and accordions before interacting
 - Interact with collection items by text or position
-- If the same action repeats {stuck_threshold}+ times without progress, return stuck
+- Only return stuck for scrolling after the result reports a boundary and no target or alternate scrollable container can make progress
+- If the same non-scroll action repeats {stuck_threshold}+ times without progress, return stuck
 - When receiving only a diff, combine it with the action history to reason about the full page
 - When you complete a plan step, include "planStepDone": true
 - Before the final irreversible step, return "confirm"
@@ -158,6 +163,20 @@ def build_planner_prompt(goal: str) -> tuple[str, str]:
 def build_agent_user_prompt(goal: str, plan: list[str], plan_index: int,
                             history: list[str], screen_text: str,
                             confirmed: bool = False) -> str:
+    prompt, _ = build_agent_user_prompt_parts(
+        goal, plan, plan_index, history, screen_text, confirmed
+    )
+    return prompt
+
+
+def build_agent_user_prompt_parts(
+    goal: str,
+    plan: list[str],
+    plan_index: int,
+    history: list[str],
+    screen_text: str,
+    confirmed: bool = False,
+) -> tuple[str, str]:
     lines = [f"Goal: {goal}", "", "Plan:"]
     for index, step in enumerate(plan, 1):
         if index - 1 < plan_index:
@@ -170,10 +189,12 @@ def build_agent_user_prompt(goal: str, plan: list[str], plan_index: int,
     current = plan_index + 1 if plan_index < len(plan) else len(plan)
     current_step = plan[plan_index] if plan_index < len(plan) else "Finish the goal"
     lines.extend(["", f"Current Step ({current}/{len(plan)}): {current_step}",
-                  "", "Action History:", "\n".join(history[-10:]) if history else "None yet",
-                  "", screen_text])
+                  "", "Action History:", "\n".join(history[-10:]) if history else "None yet"])
+    context = "\n".join(lines)
     if confirmed:
-        lines.extend(["", "The user has confirmed. Proceed with the final steps."])
+        instruction = "The user has confirmed. Proceed with the final steps."
     else:
-        lines.extend(["", "What is the next action?"])
-    return "\n".join(lines)
+        instruction = "What is the next action?"
+    prompt = f"{context}\n\n{screen_text}\n\n{instruction}"
+    conversation_history = f"{context}\n\n{instruction}"
+    return prompt, conversation_history

@@ -345,7 +345,9 @@ class ScreenTracker:
         mapping, _ = self._assign_keys(nodes)
         self.key_to_node = mapping
         tree_text = self.render_tree(roots)
-        digest = hashlib.md5(tree_text.encode("utf-8"), usedforsecurity=False).hexdigest()
+        digest = hashlib.md5(
+            (header + "\n" + tree_text).encode("utf-8"), usedforsecurity=False
+        ).hexdigest()
         changed = digest != self.previous_hash
         keys = set(mapping)
         count = len(nodes)

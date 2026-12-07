@@ -4,17 +4,61 @@
 # Licensed under the MIT License. See the LICENSE file in the project root.
 
 import os
+import sys
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
-from dotenv import load_dotenv
+from urllib.parse import urlsplit
+
+from dotenv import dotenv_values
 
 
 class ConfigError(Exception):
     """Raised when configuration is missing or invalid."""
 
 
-def _bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
+def is_local_endpoint(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local", ".lan", ".home", ".internal")):
+        return True
+    try:
+        address = ip_address(host.split("%", 1)[0])
+        return address.is_private or address.is_loopback or address.is_link_local
+    except ValueError:
+        return "." not in host
+
+
+def user_config_path() -> Path:
+    custom_directory = os.getenv("PHIL_WEB_CONFIG_DIR")
+    if custom_directory:
+        return Path(custom_directory).expanduser() / ".env"
+    if os.name == "nt":
+        config_root = Path(os.getenv("APPDATA", Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        config_root = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / "Library" / "Application Support"))
+    else:
+        config_root = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return config_root / "phil-web" / ".env"
+
+
+def _environment() -> dict[str, str]:
+    project_root = Path(__file__).resolve().parent.parent
+    paths = (user_config_path(), project_root / ".env", Path.cwd() / ".env")
+    values: dict[str, str] = {}
+    for path in paths:
+        if path.is_file():
+            values.update({key: value for key, value in dotenv_values(path).items() if value is not None})
+    values.update(os.environ)
+    return values
+
+
+def _bool(name: str, default: bool, environment: dict[str, str]) -> bool:
+    value = environment.get(name)
     if value is None or value.strip() == "":
         return default
     token = value.strip().lower()
@@ -25,8 +69,9 @@ def _bool(name: str, default: bool) -> bool:
     raise ConfigError(f"{name} must be a boolean (true/false, yes/no, on/off, or 1/0).")
 
 
-def _int(name: str, default: int, minimum: int, maximum: int) -> int:
-    value = os.getenv(name)
+def _int(name: str, default: int, minimum: int, maximum: int,
+         environment: dict[str, str]) -> int:
+    value = environment.get(name)
     if value is None or value.strip() == "":
         return default
     try:
@@ -38,8 +83,9 @@ def _int(name: str, default: int, minimum: int, maximum: int) -> int:
     return number
 
 
-def _float(name: str, default: float, minimum: float, maximum: float) -> float:
-    value = os.getenv(name)
+def _float(name: str, default: float, minimum: float, maximum: float,
+           environment: dict[str, str]) -> float:
+    value = environment.get(name)
     if value is None or value.strip() == "":
         return default
     try:
@@ -97,19 +143,20 @@ class Settings:
 
 
 def load_settings(require_api_key: bool = True) -> Settings:
-    project_root = Path(__file__).resolve().parent.parent
-    load_dotenv(project_root / ".env")
-    load_dotenv(Path.cwd() / ".env")
-    api_key = os.getenv("API_KEY", "").strip()
-    if require_api_key and api_key.lower() in {"", "your-key-here", "changeme"}:
+    environment = _environment()
+    api_key = environment.get("API_KEY", "").strip()
+    if api_key.lower() in {"your-key-here", "changeme"}:
+        api_key = ""
+    api_base_url = environment.get("API_BASE_URL", "https://api.openai.com/v1").strip()
+    if require_api_key and not api_key and not is_local_endpoint(api_base_url):
         raise ConfigError(
-            "API_KEY is missing. Copy .env.example to .env and put your real key in it."
+            "API_KEY is missing. Set it in .env, or use a local API_BASE_URL that does not require authentication."
         )
 
-    log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    log_level = environment.get("LOG_LEVEL", "INFO").strip().upper()
     if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
         raise ConfigError("LOG_LEVEL must be one of DEBUG, INFO, WARNING, or ERROR.")
-    temperature_text = os.getenv("TEMPERATURE", "").strip()
+    temperature_text = environment.get("TEMPERATURE", "").strip()
     temperature = None
     if temperature_text:
         try:
@@ -119,42 +166,42 @@ def load_settings(require_api_key: bool = True) -> Settings:
         if not 0 <= temperature <= 2:
             raise ConfigError("TEMPERATURE must be between 0 and 2.")
 
-    start_url = os.getenv("START_URL", "").strip()
+    start_url = environment.get("START_URL", "").strip()
     if start_url and not start_url.startswith(("http://", "https://")):
         raise ConfigError("START_URL must start with http:// or https://")
 
     return Settings(
         api_key=api_key,
-        api_base_url=os.getenv("API_BASE_URL", "https://api.openai.com/v1").strip(),
-        model_name=os.getenv("MODEL_NAME", "gpt-4o-mini").strip() or "gpt-4o-mini",
-        planner_model_name=os.getenv("PLANNER_MODEL_NAME", "").strip(),
-        agent_model_name=os.getenv("AGENT_MODEL_NAME", "").strip(),
-        json_mode=_bool("JSON_MODE", True),
+        api_base_url=api_base_url,
+        model_name=environment.get("MODEL_NAME", "gpt-4o-mini").strip() or "gpt-4o-mini",
+        planner_model_name=environment.get("PLANNER_MODEL_NAME", "").strip(),
+        agent_model_name=environment.get("AGENT_MODEL_NAME", "").strip(),
+        json_mode=_bool("JSON_MODE", True, environment),
         temperature=temperature,
-        request_timeout=_int("REQUEST_TIMEOUT", 60, 1, 3600),
-        max_retries=_int("MAX_RETRIES", 2, 0, 10),
-        headless=_bool("HEADLESS", False),
-        browser_profile_dir=os.getenv("BROWSER_PROFILE_DIR", "").strip(),
-        viewport_width=_int("VIEWPORT_WIDTH", 1280, 320, 7680),
-        viewport_height=_int("VIEWPORT_HEIGHT", 800, 240, 4320),
+        request_timeout=_int("REQUEST_TIMEOUT", 60, 1, 3600, environment),
+        max_retries=_int("MAX_RETRIES", 2, 0, 10, environment),
+        headless=_bool("HEADLESS", False, environment),
+        browser_profile_dir=environment.get("BROWSER_PROFILE_DIR", "").strip(),
+        viewport_width=_int("VIEWPORT_WIDTH", 1280, 320, 7680, environment),
+        viewport_height=_int("VIEWPORT_HEIGHT", 800, 240, 4320, environment),
         start_url=start_url,
-        page_timeout=_int("PAGE_TIMEOUT", 30, 1, 3600),
-        action_timeout=_int("ACTION_TIMEOUT", 10, 1, 3600),
-        allow_downloads=_bool("ALLOW_DOWNLOADS", False),
-        downloads_dir=os.getenv("DOWNLOADS_DIR", "downloads").strip() or "downloads",
-        allowed_domains=os.getenv("ALLOWED_DOMAINS", "").strip(),
-        blocked_domains=os.getenv("BLOCKED_DOMAINS", "").strip(),
-        confirm_risky=_bool("CONFIRM_RISKY", True),
-        confirm_new_domain=_bool("CONFIRM_NEW_DOMAIN", False),
-        human_handoff=_bool("HUMAN_HANDOFF", True),
-        max_steps=_int("MAX_STEPS", 30, 1, 1000),
-        stabilize_delay=_float("STABILIZE_DELAY", 0.7, 0, 60),
-        always_send_full_tree=_bool("ALWAYS_SEND_FULL_TREE", False),
-        overlap_threshold=_float("OVERLAP_THRESHOLD", 0.4, 0, 1),
-        stuck_threshold=_int("STUCK_THRESHOLD", 4, 1, 100),
-        read_text_limit=_int("READ_TEXT_LIMIT", 4000, 1, 100000),
-        shortcuts_dir=os.getenv("SHORTCUTS_DIR", "shortcuts").strip() or "shortcuts",
-        shortcut_overlap=_float("SHORTCUT_OVERLAP", 0.75, 0, 1),
+        page_timeout=_int("PAGE_TIMEOUT", 30, 1, 3600, environment),
+        action_timeout=_int("ACTION_TIMEOUT", 10, 1, 3600, environment),
+        allow_downloads=_bool("ALLOW_DOWNLOADS", False, environment),
+        downloads_dir=environment.get("DOWNLOADS_DIR", "downloads").strip() or "downloads",
+        allowed_domains=environment.get("ALLOWED_DOMAINS", "").strip(),
+        blocked_domains=environment.get("BLOCKED_DOMAINS", "").strip(),
+        confirm_risky=_bool("CONFIRM_RISKY", True, environment),
+        confirm_new_domain=_bool("CONFIRM_NEW_DOMAIN", False, environment),
+        human_handoff=_bool("HUMAN_HANDOFF", True, environment),
+        max_steps=_int("MAX_STEPS", 30, 1, 1000, environment),
+        stabilize_delay=_float("STABILIZE_DELAY", 0.7, 0, 60, environment),
+        always_send_full_tree=_bool("ALWAYS_SEND_FULL_TREE", False, environment),
+        overlap_threshold=_float("OVERLAP_THRESHOLD", 0.4, 0, 1, environment),
+        stuck_threshold=_int("STUCK_THRESHOLD", 4, 1, 100, environment),
+        read_text_limit=_int("READ_TEXT_LIMIT", 4000, 1, 100000, environment),
+        shortcuts_dir=environment.get("SHORTCUTS_DIR", "shortcuts").strip() or "shortcuts",
+        shortcut_overlap=_float("SHORTCUT_OVERLAP", 0.75, 0, 1, environment),
         log_level=log_level,
-        log_file=os.getenv("LOG_FILE", "").strip(),
+        log_file=environment.get("LOG_FILE", "").strip(),
     )
