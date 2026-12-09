@@ -230,7 +230,11 @@ def main() -> int:
                 return agent.run(goal)
 
             browser.start()
-            result = run_timed(execute_task)
+            agent.reset_wait_timer()
+            result = run_timed(
+                execute_task,
+                waiting_seconds=lambda: agent.waiting_for_user_seconds,
+            )
             print_result(result)
             return exit_code(result)
         except KeyboardInterrupt:

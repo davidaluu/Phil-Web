@@ -89,11 +89,15 @@ class ActionExecutor:
         self.read_text_limit = read_text_limit
         self.sleep = sleep or (lambda seconds: __import__("time").sleep(seconds))
 
-    def execute(self, action: Action) -> ExecutionResult:
+    def execute(self, action: Action, resolved_target=None) -> ExecutionResult:
         try:
             if action.action == "click":
                 node = self.tracker.find(action.target or "", climb=True)
                 if not node:
+                    if resolved_target is not None:
+                        return ExecutionResult(
+                            True, self.browser.click_resolved_target(resolved_target)
+                        )
                     return ExecutionResult(False, f"Element not found: '{action.target}'. Use an id or text that appears in the UI tree.")
                 if node.disabled:
                     return ExecutionResult(False, f"'{node.text or node.name or action.target}' is disabled.")

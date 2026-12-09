@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 from .safety import NavigationPolicy, host_of, origin_of, strip_query
 
@@ -492,13 +493,14 @@ class Browser:
         with self._convert():
             try:
                 locator.fill(text, timeout=self.settings.action_timeout * 1000)
-                return "fill"
             except Exception:
                 locator.click(timeout=self.settings.action_timeout * 1000)
                 modifier = "Meta+A" if __import__("platform").system() == "Darwin" else "Control+A"
                 self._page.keyboard.press(modifier)
                 self._page.keyboard.type(text)
                 return "click + select all + type"
+            locator.blur()
+            return "fill"
 
     def press_key(self, key: str) -> str:
         with self._convert():
@@ -534,7 +536,7 @@ class Browser:
                 return True
         return False
 
-    def _find_target_locator(self, target: str):
+    def _find_target_locator(self, target: str, occurrence: int | None = None):
         roles = ("button", "link", "textbox", "searchbox", "checkbox", "radio", "tab", "option")
         for frame in self._page.frames:
             locators = [frame.get_by_label(target, exact=True)]
@@ -549,9 +551,51 @@ class Browser:
                     for index in range(locator.count())
                     if locator.nth(index).is_visible()
                 ]
-                if len(visible) == 1:
+                if occurrence is None and len(visible) == 1:
                     return frame, visible[0]
+                if occurrence is not None and len(visible) >= occurrence:
+                    visible.sort(
+                        key=lambda item: (item.bounding_box() or {}).get("y", float("inf"))
+                    )
+                    return frame, visible[occurrence - 1]
         return None
+
+    def resolve_click_target(self, target: str):
+        with self._convert():
+            found = self._find_target_locator(target)
+            if found is None:
+                base, separator, suffix = target.rpartition("#")
+                if separator and base and suffix.isdigit() and int(suffix) > 0:
+                    found = self._find_target_locator(base, int(suffix))
+            if found is None:
+                return None
+
+            frame, locator = found
+            details = locator.evaluate("""element => {
+                const link = element.closest("a[href]");
+                return {
+                    text: element.innerText || element.value || "",
+                    name: element.getAttribute("aria-label") || "",
+                    dom_id: element.id || "",
+                    name_attr: element.getAttribute("name") || "",
+                    href: link ? link.href : ""
+                };
+            }""")
+            details["name"] = details["name"] or target
+            details["disabled"] = locator.is_disabled()
+        return SimpleNamespace(frame=frame, locator=locator, **details)
+
+    def click_resolved_target(self, target) -> str:
+        if target.disabled:
+            raise BrowserError(f"'{target.text or target.name}' is disabled.")
+        with self._convert():
+            target.locator.scroll_into_view_if_needed(
+                timeout=self.settings.action_timeout * 1000
+            )
+            target.locator.click(timeout=self.settings.action_timeout * 1000)
+        self._switch_to_popup_if_needed()
+        self._check_post_navigation()
+        return f"Clicked '{target.text or target.name}'."
 
     def _scroll_candidates(self, requested_ref: str | None) -> list[tuple[object, object | None, str]]:
         frames = list(self._page.frames)
@@ -647,7 +691,12 @@ class Browser:
         with self._convert():
             if ref:
                 _, locator = self._locate_frame_and_locator(ref)
-                raw = locator.inner_text()
+                tag_name = locator.evaluate("(element) => element.tagName")
+                raw = (
+                    locator.input_value()
+                    if tag_name in {"INPUT", "TEXTAREA", "SELECT"}
+                    else locator.inner_text()
+                )
             else:
                 raw = self._page.locator("body").inner_text()
         import re

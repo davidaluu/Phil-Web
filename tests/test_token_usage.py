@@ -128,6 +128,9 @@ class AgentTokenLogTests(unittest.TestCase):
                 total_tokens=15,
                 input_token_estimates=estimates_by_call[call_index],
                 input_token_estimate_method="tiktoken/o200k_base",
+                model_name="gpt-4o",
+                raw_reply='{"action":"done"}',
+                usage=None,
             )
             result = responses[call_index]
             call_index += 1

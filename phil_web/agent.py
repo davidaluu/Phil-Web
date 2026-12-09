@@ -7,7 +7,9 @@ import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from .actions import Action, ActionError, ActionExecutor, parse_action
 from .browser import BrowserError
@@ -51,6 +53,7 @@ class RunStats:
         default_factory=lambda: dict.fromkeys(INPUT_TOKEN_CATEGORIES, 0)
     )
     input_token_estimate_methods: set[str] = field(default_factory=set)
+    waiting_for_user: float = 0.0
     elapsed: float = 0.0
     shortcut_replay: str = ""
 
@@ -69,8 +72,33 @@ class Agent:
         self.logger = logging.getLogger("phil_web")
         self.last_run: RunRecord | None = None
         self.last_stats = RunStats()
+        self._user_wait_seconds = 0.0
+        self.confirm = self._track_user_wait(confirm)
+        self.handoff = self._track_user_wait(handoff)
         if (settings.confirm_risky or settings.confirm_new_domain) and confirm is None:
             raise ValueError("A confirm callback is required when confirmations are enabled.")
+
+    def _track_user_wait(self, callback):
+        if callback is None:
+            return None
+
+        def measured(*args, **kwargs):
+            started = self.clock()
+            try:
+                return callback(*args, **kwargs)
+            finally:
+                elapsed = self.clock() - started
+                self._user_wait_seconds += elapsed
+                self.last_stats.waiting_for_user += elapsed
+
+        return measured
+
+    @property
+    def waiting_for_user_seconds(self) -> float:
+        return self._user_wait_seconds
+
+    def reset_wait_timer(self) -> None:
+        self._user_wait_seconds = 0.0
 
     def _visited_gates(self, action: Action, target_node=None) -> bool:
         if action.action in {"goto", "new_tab"}:
@@ -131,7 +159,39 @@ class Agent:
         self.logger.info("Screen: %s", state.describe())
         return info, state
 
-    def _plan(self, goal: str) -> list[str]:
+    def _observe_with_empty_retries(self) -> tuple[object, object]:
+        info, state = self._observe()
+        current_url = str(getattr(info, "url", "") or "").strip().rstrip("/").lower()
+        if current_url in {"", "about:blank", "chrome://newtab"}:
+            return info, state
+        for retry in range(1, 5):
+            if getattr(state, "element_count", None) != 0:
+                return info, state
+            self.logger.warning(
+                "Page read returned 0 elements; retrying read %d/4 in 1 second.",
+                retry,
+            )
+            self.sleep(1)
+            info, state = self._observe()
+        if getattr(state, "element_count", None) != 0:
+            return info, state
+
+        self.logger.warning("Page still has 0 elements after 4 retries; reloading once.")
+        try:
+            self.browser.reload()
+            self.browser.wait_for_settle()
+        except BrowserError as exc:
+            if exc.fatal:
+                raise
+            self.logger.warning("Could not reload the empty page: %s", exc)
+        info, state = self._observe()
+        if getattr(state, "element_count", None) == 0:
+            self.logger.warning(
+                "Page rendered nothing after reload; sending the empty observation to the model."
+            )
+        return info, state
+
+    def _plan(self, goal: str) -> tuple[list[str], str | None]:
         system, user = build_planner_prompt(goal)
         try:
             categories = {
@@ -156,12 +216,13 @@ class Agent:
             if not plan:
                 raise ValueError
             plan = plan[:10]
-            return plan
+            start_url = result.get("start_url")
+            return plan, start_url if isinstance(start_url, str) else None
         except (ModelError, ValueError) as exc:
             if isinstance(exc, ModelError) and exc.fatal:
                 raise
             self.logger.warning("Could not create a usable plan; using the goal as a one-step plan.")
-            return [goal]
+            return [goal], None
 
     def _count_call(self, call) -> None:
         if call.prompt_tokens is not None:
@@ -198,6 +259,40 @@ class Agent:
         )
         return f" | {provider_usage} | {estimates}"
 
+    def _log_agent_model_response(self, step_number: int, call) -> None:
+        self.logger.info(
+            "Agent step %d | model: %s | raw model reply (%d characters):\n%s",
+            step_number,
+            call.model_name,
+            len(call.raw_reply),
+            call.raw_reply,
+        )
+        usage = call.usage
+        model_dump = getattr(usage, "model_dump", None)
+        if callable(model_dump):
+            usage = model_dump(mode="json")
+        completion_details = (
+            usage.get("completion_tokens_details")
+            if isinstance(usage, Mapping)
+            else getattr(usage, "completion_tokens_details", None)
+        )
+        reasoning_tokens = (
+            completion_details.get("reasoning_tokens")
+            if isinstance(completion_details, Mapping)
+            else getattr(completion_details, "reasoning_tokens", None)
+        )
+        self.logger.info(
+            "Agent step %d | reasoning effort: %s | reasoning tokens: %s",
+            step_number,
+            getattr(self.model.settings, "reasoning_effort", ""),
+            self._format_tokens(reasoning_tokens),
+        )
+        self.logger.info(
+            "Agent step %d | full API usage: %s",
+            step_number,
+            json.dumps(usage, ensure_ascii=False, default=str),
+        )
+
     @staticmethod
     def _format_tokens(value: int | None) -> str:
         return f"{value:,}" if value is not None else "not reported"
@@ -226,6 +321,7 @@ class Agent:
         repeat_signature = ""
         repeat_count = 0
         handoffs = 0
+        ignored_done_actions = 0
 
         try:
             if self.settings.start_url:
@@ -239,11 +335,37 @@ class Agent:
                     if hasattr(exc, "fatal") and exc.fatal:
                         raise
             self.logger.info("Goal: %s", goal)
-            plan = self._plan(goal)
+            plan, planner_start_url = self._plan(goal)
             self.last_run.plan = plan
             self.logger.info("Plan:")
             for index, step in enumerate(plan, 1):
                 self.logger.info("  %d. %s", index, step)
+
+            if planner_start_url:
+                candidate_url = planner_start_url.strip()
+                try:
+                    parsed_url = urlsplit(candidate_url)
+                    if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
+                        raise ValueError("Invalid planner start URL.")
+                    parsed_url.port
+                    candidate_url = self.browser.policy.check(candidate_url)
+                except ValueError:
+                    candidate_url = ""
+                if candidate_url:
+                    navigation = Action(action="goto", url=candidate_url)
+                    if not self._visited_gates(navigation):
+                        return self._finish(
+                            started, "aborted", 0, "Confirmation declined.", history
+                        )
+                    try:
+                        self.browser.goto(candidate_url)
+                        self.browser.wait_for_settle()
+                        self.logger.info("Navigated to start URL: %s", candidate_url)
+                        plan_index = min(plan_index + 1, len(plan))
+                    except BrowserError as exc:
+                        if exc.fatal:
+                            raise
+                        self.logger.warning("Could not open planner start URL: %s", exc)
 
             executor = ActionExecutor(self.browser, self.tracker,
                                       self.settings.read_text_limit, self.sleep)
@@ -255,7 +377,7 @@ class Agent:
                                  plan_index + 1, len(plan), current_step)
                 read_started = self.clock()
                 try:
-                    info, state = self._observe()
+                    info, state = self._observe_with_empty_retries()
                 except BrowserError as exc:
                     if exc.fatal:
                         raise
@@ -275,6 +397,7 @@ class Agent:
                     confirmed=self.risky_approved
                 )
                 model_started = self.clock()
+                previous_call = self.model.last_call
                 try:
                     system = build_agent_prompt(self.settings.stuck_threshold)
                     token_categories = {
@@ -311,8 +434,24 @@ class Agent:
                     if consecutive_errors >= 4:
                         return self._finish(started, "failed", step_number, str(exc), history)
                     continue
+                finally:
+                    call = self.model.last_call
+                    if call is not None and call is not previous_call:
+                        self._log_agent_model_response(step_number, call)
 
                 if action.action == "done":
+                    if plan_index + 1 < len(plan) and ignored_done_actions < 3:
+                        ignored_done_actions += 1
+                        plan_index += 1
+                        consecutive_errors = 0
+                        history.append(
+                            f"{step_number}. done ignored: plan steps remain"
+                        )
+                        self.logger.warning(
+                            "Ignoring done action: plan steps remain (%d/3).",
+                            ignored_done_actions,
+                        )
+                        continue
                     return self._finish(started, "completed", step_number,
                                         action.summary or "Goal completed.", history)
                 if action.action == "stuck":
@@ -356,16 +495,20 @@ class Agent:
                         return self._finish(started, "stuck", step_number, message, history)
 
                 target_node = self.tracker.find(action.target or "", climb=True) if action.target else None
-                if not self._risky_gate(action, target_node):
+                resolved_target = None
+                if action.action == "click" and target_node is None and action.target:
+                    resolved_target = self.browser.resolve_click_target(action.target)
+                safety_target = resolved_target or target_node
+                if not self._risky_gate(action, safety_target):
                     return self._finish(started, "aborted", step_number, "Confirmation declined.", history)
-                if not self._visited_gates(action, target_node):
+                if not self._visited_gates(action, safety_target):
                     return self._finish(started, "aborted", step_number, "Confirmation declined.", history)
 
                 origin_before = info.origin
                 expectation_keys = self.tracker.expectation_keys(target_node) if target_node else []
                 action_started = self.clock()
                 try:
-                    result = executor.execute(action)
+                    result = executor.execute(action, resolved_target=resolved_target)
                 except BrowserError as exc:
                     if exc.fatal:
                         return self._finish(started, "failed", step_number, str(exc), history)
@@ -437,7 +580,8 @@ class Agent:
 
     def _finish(self, started: float, status: str, steps: int, message: str,
                 history: list[str]) -> RunResult:
-        self.last_stats.elapsed = self.clock() - started
+        elapsed = self.clock() - started
+        self.last_stats.elapsed = max(0.0, elapsed - self.last_stats.waiting_for_user)
         self.last_stats.steps = steps
         self.last_run.status = status
         self._log_summary(status)
@@ -462,9 +606,9 @@ class Agent:
             estimate_method,
         )
         self.logger.info(
-            "Run summary: status=%s | time=%.1fs | steps=%d | model calls=%d "
+            "Run summary: status=%s | time=%.1fs | waiting for user=%.1fs | steps=%d | model calls=%d "
             "(planner %d, agent %d) | trees: %d full, %d diff | %s | %s | shortcut: %s",
-            status, stats.elapsed, stats.steps,
+            status, stats.elapsed, stats.waiting_for_user, stats.steps,
             stats.planner_calls + stats.agent_calls, stats.planner_calls, stats.agent_calls,
             stats.full_trees, stats.diff_trees, provider_tokens, input_estimates,
             stats.shortcut_replay or "none",

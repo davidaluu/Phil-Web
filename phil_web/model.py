@@ -4,6 +4,7 @@
 # Licensed under the MIT License. See the LICENSE file in the project root.
 
 import json
+import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -70,6 +71,9 @@ class CallInfo:
     total_tokens: int | None = None
     input_token_estimates: dict[str, int] = field(default_factory=dict)
     input_token_estimate_method: str | None = None
+    model_name: str = ""
+    raw_reply: str = ""
+    usage: object | None = None
 
 
 def _extract_json(text: str) -> dict:
@@ -119,6 +123,8 @@ class ModelClient:
             raise ModelError("The OpenAI package is not installed. Run: uv sync", fatal=True)
         self.settings = settings
         self.last_call: CallInfo | None = None
+        self.logger = logging.getLogger("phil_web")
+        self._reasoning_effort_unsupported_models: set[str] = set()
         api_key = settings.api_key or ("local" if is_local_endpoint(settings.api_base_url) else None)
         self._client = OpenAI(api_key=api_key, base_url=settings.api_base_url,
                               timeout=settings.request_timeout, max_retries=settings.max_retries)
@@ -153,6 +159,19 @@ class ModelClient:
             f"The model API request failed ({type(exc).__name__}). Check the server logs and endpoint configuration.",
             True,
         )
+
+    @staticmethod
+    def _reasoning_effort_rejected(exc: Exception, value: str) -> bool:
+        text = str(exc).lower()
+        status = getattr(exc, "status_code", None)
+        mentions_parameter = "reasoning_effort" in text or "reasoning effort" in text
+        rejects_value = (
+            value.lower() in text
+            and any(term in text for term in ("unsupported value", "invalid value", "not supported"))
+        )
+        return (
+            status in {400, 422} and (mentions_parameter or rejects_value)
+        ) or (isinstance(exc, TypeError) and mentions_parameter)
 
     def check_connection(self) -> tuple[str, ...]:
         requested_models = tuple(dict.fromkeys(
@@ -218,12 +237,30 @@ class ModelClient:
             kwargs["response_format"] = {"type": "json_object"}
         if self.settings.temperature is not None:
             kwargs["temperature"] = self.settings.temperature
+        reasoning_effort = getattr(self.settings, "reasoning_effort", "")
+        if reasoning_effort and model_name not in self._reasoning_effort_unsupported_models:
+            kwargs["reasoning_effort"] = reasoning_effort
         started = time.monotonic()
         try:
             response = self._client.chat.completions.create(**kwargs)
         except Exception as exc:
-            friendly, fatal = self._api_error(exc)
-            raise ModelError(friendly, fatal=fatal) from exc
+            if "reasoning_effort" not in kwargs or not self._reasoning_effort_rejected(
+                exc, reasoning_effort
+            ):
+                friendly, fatal = self._api_error(exc)
+                raise ModelError(friendly, fatal=fatal) from exc
+            kwargs.pop("reasoning_effort")
+            self._reasoning_effort_unsupported_models.add(model_name)
+            self.logger.warning(
+                "The model provider rejected REASONING_EFFORT (%s); retrying without it for model %s.",
+                exc,
+                model_name,
+            )
+            try:
+                response = self._client.chat.completions.create(**kwargs)
+            except Exception as retry_exc:
+                friendly, fatal = self._api_error(retry_exc)
+                raise ModelError(friendly, fatal=fatal) from retry_exc
         elapsed = time.monotonic() - started
         usage = getattr(response, "usage", None)
         prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
@@ -231,18 +268,21 @@ class ModelClient:
         total_tokens = getattr(usage, "total_tokens", None) if usage else None
         categories = token_categories or {}
         estimates, estimate_method = _estimate_input_tokens(model_name, categories)
-        self.last_call = CallInfo(
-            elapsed,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            estimates,
-            estimate_method if categories else None,
-        )
         try:
             text = response.choices[0].message.content or ""
         except (AttributeError, IndexError):
             text = ""
+        self.last_call = CallInfo(
+            seconds=elapsed,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            input_token_estimates=estimates,
+            input_token_estimate_method=estimate_method if categories else None,
+            model_name=model_name,
+            raw_reply=text,
+            usage=usage,
+        )
         return text
 
     def complete(

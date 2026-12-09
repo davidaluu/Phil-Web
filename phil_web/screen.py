@@ -261,11 +261,15 @@ class ScreenTracker:
             return None
         target = str(target).strip()
         nodes = self.current_nodes
-        exact_id = [n for n in nodes if n.dom_id == target]
-        exact_name_attr = [n for n in nodes if n.name_attr == target]
-        exact_text = [n for n in nodes if target.lower() in {n.text.lower(), n.name.lower()}]
-        partial = [n for n in nodes if target.lower() in n.text.lower() or target.lower() in n.name.lower()]
-        candidates = exact_id or exact_name_attr or exact_text or partial
+        keyed_node = self.key_to_node.get(target)
+        if keyed_node:
+            candidates = [keyed_node]
+        else:
+            exact_id = [n for n in nodes if n.dom_id == target]
+            exact_name_attr = [n for n in nodes if n.name_attr == target]
+            exact_text = [n for n in nodes if target.lower() in {n.text.lower(), n.name.lower()}]
+            partial = [n for n in nodes if target.lower() in n.text.lower() or target.lower() in n.name.lower()]
+            candidates = exact_id or exact_name_attr or exact_text or partial
         candidates = sorted(candidates, key=lambda n: (not n.is_interactive, n.area))
         if not candidates:
             match = re.match(r"^(.+)#(\d+)$", target)

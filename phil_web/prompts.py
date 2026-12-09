@@ -15,11 +15,14 @@ Return this exact format:
   "plan": [
     "Step 1 description",
     "Step 2 description"
-  ]
+  ],
+  "start_url": "https://..."
 }
 
 Rules:
+- If the goal names a specific website or the first step is to open a known site, include its URL as start_url; otherwise omit it.
 - Be specific about what to open, click, type, select, or scroll
+- For lookup or question goals, plan to read the answer from the current results first. Only plan to open another page if the answer is not shown there.
 - Include opening the website as the first step if needed
 - Account for common dialogs that might appear, such as cookie banners, sign-in pop-ups and notification prompts
 - Keep steps concise but clear
@@ -122,6 +125,8 @@ AGENT CONTROL:
 - { "action": "stuck", "reason": "explain why you are stuck" }
 
 Rules:
+- If the goal is a question or lookup, check whether the current page already shows the answer, and if so return done with the answer. If the goal asks you to DO something (book, buy, fill in, log in, send), never return done just because a page opened. Return done only when the page shows the result of the action, for example a confirmation or the stopping point the user named.
+- If you need the exact wording before returning done, use read_text on the relevant page element.
 - Return one action at a time
 - Return "done" only when the page confirms the goal is achieved; return "stuck" if blocked
 - Base all decisions on the current page tree and action history. Never guess element ids
@@ -131,6 +136,7 @@ Rules:
 - Dismiss cookie banners and pop-ups before continuing
 - If the page is still loading or the tree looks empty, use wait
 - Use read_text when you need page content beyond the tree
+- For quantity controls with + and - buttons, click the + button instead of typing a number. After changing a quantity, check that the total or the shown number changed; if it did not, use the + button.
 - Before blind scrolling, use the requested element's text or accessible name as the scroll target; Phil Web searches the DOM and scrolls a found off-screen target into view
 - If the target is not found, scroll by a substantial viewport fraction and inspect the next observation; use a larger amount when little relevant content appears and a smaller amount when getting close
 - For nested scrolling, target a visible element marked scrollable; if a scroll reports no movement, try another relevant container or direction instead of repeating it

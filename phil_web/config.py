@@ -104,6 +104,7 @@ class Settings:
     model_name: str = "gpt-4o-mini"
     planner_model_name: str = ""
     agent_model_name: str = ""
+    reasoning_effort: str = ""
     json_mode: bool = True
     temperature: float | None = None
     request_timeout: int = 60
@@ -148,6 +149,16 @@ def load_settings(require_api_key: bool = True) -> Settings:
     if api_key.lower() in {"your-key-here", "changeme"}:
         api_key = ""
     api_base_url = environment.get("API_BASE_URL", "https://api.openai.com/v1").strip()
+    try:
+        parsed_api_url = urlsplit(api_base_url)
+        default_reasoning_effort = (
+            "low"
+            if parsed_api_url.scheme == "https"
+            and parsed_api_url.hostname == "api.openai.com"
+            else ""
+        )
+    except ValueError:
+        default_reasoning_effort = ""
     if require_api_key and not api_key and not is_local_endpoint(api_base_url):
         raise ConfigError(
             "API_KEY is missing. Set it in .env, or use a local API_BASE_URL that does not require authentication."
@@ -176,6 +187,9 @@ def load_settings(require_api_key: bool = True) -> Settings:
         model_name=environment.get("MODEL_NAME", "gpt-4o-mini").strip() or "gpt-4o-mini",
         planner_model_name=environment.get("PLANNER_MODEL_NAME", "").strip(),
         agent_model_name=environment.get("AGENT_MODEL_NAME", "").strip(),
+        reasoning_effort=environment.get(
+            "REASONING_EFFORT", default_reasoning_effort
+        ).strip(),
         json_mode=_bool("JSON_MODE", True, environment),
         temperature=temperature,
         request_timeout=_int("REQUEST_TIMEOUT", 60, 1, 3600, environment),
